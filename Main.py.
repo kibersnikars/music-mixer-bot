@@ -1,1 +1,165 @@
 
+import os
+import random
+import tempfile
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from fastapi import FastAPI, Request, HTTPException
+from pydub import AudioSegment
+
+TOKEN = os.environ["BOT_TOKEN"]
+WEBHOOK_URL = os.environ["WEBHOOK_URL"]
+WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
+
+bot = Bot(
+    token=TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+)
+dp = Dispatcher()
+app = FastAPI()
+
+playlists = {}
+
+def menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔀 Перемешать музыку", callback_data="shuffle")],
+        [InlineKeyboardButton(text="🎧 Создать единый микс", callback_data="mix")],
+        [InlineKeyboardButton(text="🗑 Очистить список", callback_data="clear")]
+    ])
+
+@dp.message(CommandStart())
+async def start(message: Message):
+    playlists[message.from_user.id] = []
+    await message.answer(
+        "Привет! 🎵\n\n"
+        "Отправляй мне музыкальные файлы. "
+        "Когда закончишь, выбери нужное действие:",
+        reply_markup=menu()
+    )
+
+@dp.message(F.audio | F.document)
+async def receive_music(message: Message):
+    user_id = message.from_user.id
+
+    audio = message.audio or message.document
+
+    if not audio or not audio.mime_type or not audio.mime_type.startswith("audio/"):
+        await message.answer("Пожалуйста, отправь аудиофайл.")
+        return
+
+    if audio.file_size and audio.file_size > 20 * 1024 * 1024:
+        await message.answer("Файл слишком большой. Максимум 20 МБ.")
+        return
+
+    playlists.setdefault(user_id, [])
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".audio") as temp:
+        path = temp.name
+
+    try:
+        file = await bot.get_file(audio.file_id)
+        await bot.download_file(file.file_path, path)
+        playlists[user_id].append(path)
+
+        await message.answer(
+            f"✅ Музыка добавлена!\n"
+            f"Всего композиций: {len(playlists[user_id])}",
+            reply_markup=menu()
+        )
+    except Exception:
+        Path(path).unlink(missing_ok=True)
+        await message.answer("Не удалось загрузить файл. Попробуй ещё раз.")
+
+@dp.callback_query(F.data == "shuffle")
+async def shuffle(callback: CallbackQuery):
+    tracks = playlists.get(callback.from_user.id, [])
+
+    if not tracks:
+        await callback.answer("Сначала загрузи музыку!", show_alert=True)
+        return
+
+    random.shuffle(tracks)
+    playlists[callback.from_user.id] = tracks
+
+    await callback.message.answer(
+        f"🔀 Порядок изменён!\nКомпозиции: {len(tracks)}"
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data == "mix")
+async def create_mix(callback: CallbackQuery):
+    tracks = playlists.get(callback.from_user.id, [])
+
+    if not tracks:
+        await callback.answer("Сначала загрузи музыку!", show_alert=True)
+        return
+
+    await callback.answer()
+    status = await callback.message.answer("🎧 Создаю микс...")
+
+    try:
+        result = AudioSegment.empty()
+
+        for path in tracks:
+            song = AudioSegment.from_file(path)
+            result += song
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as temp:
+            output = temp.name
+
+        result.export(output, format="mp3", bitrate="192k")
+
+        await callback.message.answer_document(
+            document=output,
+            caption="🎵 Твой музыкальный микс готов!"
+        )
+
+        Path(output).unlink(missing_ok=True)
+
+    except Exception:
+        await callback.message.answer(
+            "Не удалось создать микс. "
+            "Проверь формат аудиофайлов."
+        )
+
+    finally:
+        await status.delete()
+
+@dp.callback_query(F.data == "clear")
+async def clear(callback: CallbackQuery):
+    user_id = callback.from_user.id
+
+    for path in playlists.get(user_id, []):
+        Path(path).unlink(missing_ok=True)
+
+    playlists[user_id] = []
+    await callback.message.answer("🗑 Список музыки очищен.")
+    await callback.answer()
+
+@app.on_event("startup")
+async def startup():
+    await bot.set_webhook(
+        url=f"{WEBHOOK_URL}/webhook",
+        secret_token=WEBHOOK_SECRET
+    )
+
+@app.post("/webhook")
+async def webhook(request: Request):
+    if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403)
+
+    from aiogram.types import Update
+    data = await request.json()
+    update = Update.model_validate(data, context={"bot": bot})
+    await dp.feed_update(bot, update)
+    return {"ok": True}
+
+@app.get("/")
+async def health():
+    return {"status": "Music Mixer Bot is running"}
+
